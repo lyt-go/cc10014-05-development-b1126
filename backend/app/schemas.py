@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 T = TypeVar("T")
 
@@ -27,5 +27,12 @@ class EntryPayload(BaseModel):
 
 
 class ActionPayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     action: str
     remark: str | None = None
+    context: dict[str, Any] | None = None
+    receipt_id: int | str | None = None
+    receipt_no: str | None = None
+    idempotency_key: str | None = None
+    values: dict[str, Any] | None = None

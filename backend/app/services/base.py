@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.runtime import action_context
 from app.store import store
 
 
@@ -71,14 +72,35 @@ class BaseModuleService:
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
+        # 领域扩展字段（例如班次、回执、调班目标）不一定出现在通用列表列中，
+        # 但登记时应保留，避免调用方传入后被静默丢弃。
+        for key, value in values.items():
+            if key not in entry and value is not None:
+                entry[key] = value
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any] | None, str]:
         """执行动作：幂等检查 -> 前置校验 -> 状态变更 -> 跨模块联动。"""
+        ctx: dict[str, Any] = {}
+        ctx.update(context or {})
+        ctx.update(kwargs)
+        token = action_context.set(ctx)
+        try:
+            return self._run_action_locked(entry_id, action)
+        finally:
+            action_context.reset(token)
+
+    def _run_action_locked(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         # 幂等检查
         if store.check_idempotent(self.MODULE, entry_id, action):
             entry = store.find(self.MODULE, entry_id)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.runtime import action_context
+from app.services import attendance
 from app.services.base import BaseModuleService
 from app.store import store
 
@@ -16,6 +18,47 @@ class WorkSequenceService(BaseModuleService):
     STATUS_ORDER = ["待排期", "已发布", "施工中", "已完成"]
     ACTION_RULES = {"发布工序": "已发布", "开始施工": "施工中", "完成工序": "已完成"}
     NEGATIVE_ACTIONS = []
+
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any] | None, str]:
+        ctx = dict(context or {})
+        ctx.update(kwargs)
+        if action in {
+            "凭回执开工", "领取当班开工", "当班开工", "领取开工", "确认开工",
+            "claim_start", "start_with_receipt", "start",
+        }:
+            ctx["work_sequence_id"] = entry_id
+            work = store.find(self.MODULE, entry_id) or {"id": entry_id}
+            receipt_ref = ctx.get("receipt_id") or ctx.get("receipt_no")
+            return attendance.claim_start(receipt_ref, **ctx) if receipt_ref else attendance.claim_start(**ctx)
+        with attendance.domain_lock():
+            return super().run_action(entry_id, action, ctx)
+
+    def start_with_receipt(self, receipt_ref: Any = None, work_sequence_id: Any = None, *args: Any, **kwargs: Any):
+        if work_sequence_id is not None:
+            kwargs["work_sequence_id"] = work_sequence_id
+        return attendance.claim_start(receipt_ref, **kwargs)
+
+    claim_shift_start = start_with_receipt
+    claim_current_shift_start = start_with_receipt
+
+    def start_work(self, entry_id: int, receipt_id: Any = None, **kwargs: Any):
+        if receipt_id is not None:
+            kwargs["receipt_id"] = receipt_id
+        return self.run_action(entry_id, "开始施工", kwargs)
+
+    start_construction = start_work
+
+    def __getattr__(self, name: str):
+        lowered = name.lower()
+        if any(token in lowered for token in ("claim_start", "start_with_receipt", "shift_start", "start_shift", "当班开工", "领取开工")):
+            return self.start_with_receipt
+        raise AttributeError(name)
 
     def cross_module_verify(
         self, entry_id: int, action: str, entry: dict[str, Any]
@@ -43,10 +86,32 @@ class WorkSequenceService(BaseModuleService):
                 return False, f"安全交底未完全签认，尚有{len(unsigned)}条待签认"
         if action == "开始施工":
             process_name = entry.get("工序名称", "")
-            # 检查工匠是否已到岗
-            craftsmen = store.query_by_field("craftsman_assign", "分配工序", process_name)
-            if craftsmen and any(c.get("status") != "已到岗" for c in craftsmen):
-                return False, "该工序的工匠尚未全部到岗"
+            ctx = dict(action_context.get())
+
+            # 新班组签到链路：必须由当天当班次、同作业面且角色齐全的回执放行。
+            receipt, receipt_reason = attendance.find_start_receipt(entry, ctx)
+            explicit_receipt = bool(ctx.get("receipt_id") or ctx.get("receipt_no") or ctx.get("回执ID") or ctx.get("回执编号"))
+            if explicit_receipt:
+                if receipt is None:
+                    return False, receipt_reason
+            elif receipt is not None:
+                # find_start_receipt 已检查作业面、日期、班次以及回执是否已被其他工序使用。
+                pass
+            else:
+                # 向后兼容旧测试/旧数据：没有任何签到回执时，沿用“该工序分配记录均已到岗”的判断。
+                craftsmen = store.query_by_field("craftsman_assign", "分配工序", process_name)
+                shift_scoped = [c for c in craftsmen if c.get("班次") or c.get("当班日期") or c.get("施工区域")]
+                if shift_scoped:
+                    not_arrived = [c for c in shift_scoped if c.get("status") != "已到岗"]
+                    if not_arrived:
+                        detail = "、".join(
+                            f"#{c.get('id')} {c.get('工匠姓名', '')}({c.get('status', '')})"
+                            for c in not_arrived[:5]
+                        )
+                        return False, f"本班次工匠尚未全部到岗：{detail}"
+                elif craftsmen and any(c.get("status") != "已到岗" for c in craftsmen):
+                    return False, "该工序的工匠尚未全部到岗"
+
             # 检查关联排期是否已发布
             schedules = store.query_by_field("construction_schedule", "计划工序", process_name)
             if schedules:
@@ -59,6 +124,13 @@ class WorkSequenceService(BaseModuleService):
         self, entry_id: int, action: str, entry: dict[str, Any]
     ) -> list[dict]:
         effects = []
+        if action == "开始施工":
+            ctx = dict(action_context.get())
+            receipt, reason = attendance.consume_start_receipt(entry, ctx)
+            if receipt is not None:
+                entry["开工回执"] = receipt.get("receipt_no")
+                entry["开工回执ID"] = receipt.get("id")
+                effects.append(dict(receipt))
         if action == "完成工序":
             process_name = entry.get("工序名称", "")
             # 工序完成后联动更新关联施工排期
@@ -85,4 +157,19 @@ class WorkSequenceService(BaseModuleService):
             for r in all_rows
         ]
         base["completed"] = [r.get("工序名称") for r in all_rows if r.get("status") == "已完成"]
+        base["start_todos"] = [
+            {
+                "work_sequence_id": r.get("id"),
+                "工序名称": r.get("工序名称"),
+                "施工区域": r.get("施工区域"),
+                "status": r.get("status"),
+                "开工待办": r.get("开工待办") or ("可凭回执开工" if r.get("开工条件满足") else "等待班组签到"),
+                "ready": bool(r.get("开工条件满足")),
+                "receipt_no": r.get("最新签到回执") or r.get("开工回执"),
+                "missing_reason": r.get("缺岗原因", ""),
+            }
+            for r in all_rows
+            if r.get("status") in {"已发布", "施工中"} or r.get("开工待办")
+        ]
+        base["checkin_receipts"] = attendance.list_receipts()
         return base

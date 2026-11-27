@@ -69,6 +69,32 @@ npm run dev
 | 变更签证 | `change_order` | 变更签证单 | 变更事项、变更原因、影响工序 |
 | 竣工总结 | `completion_summary` | 竣工报告 | 修缮项目、开工日期、竣工日期 |
 
+## 班组批量签到与开工回执
+
+工匠分配页提供“批量签到/确认到岗”入口，也可调用：
+
+```http
+POST /api/craftsman_assign/batch-checkin
+Content-Type: application/json
+
+{
+  "idempotency_key": "north-20261127-day",
+  "team": "挂瓦组",
+  "date": "2026-11-27",
+  "shift": "白班",
+  "process": "北屋面瓦作",
+  "area": "北屋面",
+  "assignment_ids": [12, 15]
+}
+```
+
+- 只受理当天、当班次、同作业面且仍有效的原分配记录；同名工匠优先用分配记录 ID 辨认。
+- 返回 `receipt` / `receipt_no`，并在 `invalid_items` 中指出具体哪条分配未生效及原因。
+- 挂瓦工和起运工匠均到岗时回执 `can_start=true`，同时把工序编排待办更新为“可凭回执开工”。
+- 工序可直接执行“开始施工”自动匹配回执，也可在动作上下文传 `receipt_id`；回执只能被一个工序班次消费。
+- 调班入口为 `POST /api/craftsman_assign/{id}/transfer`。已被回执用于开工的班次优先按实际回执受理，迟到调班不能改写；未使用回执会随调班失效。
+- 相同 `idempotency_key` 或相同签到名单/班次的重复提交只返回原回执，不重复落状态，也不会把已调班工匠写回旧班次。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。

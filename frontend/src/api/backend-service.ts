@@ -29,11 +29,39 @@ export async function runAction(
   key: string,
   id: number,
   action: string,
-): Promise<ActionResult> {
+  context: Record<string, unknown> = {},
+): Promise<ActionResult & Record<string, any>> {
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({ action, ...context }),
   })
+  return await response.json()
+}
+
+export async function batchCheckIn(
+  payload: Record<string, unknown>,
+): Promise<Record<string, any>> {
+  const response = await request('/api/craftsman_assign/batch-checkin', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+  return await response.json()
+}
+
+export async function transferAssignment(
+  id: number | string,
+  payload: Record<string, unknown>,
+): Promise<ActionResult & Record<string, any>> {
+  const response = await request(`/api/craftsman_assign/${id}/transfer`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+  return await response.json()
+}
+
+export async function listCheckInReceipts(): Promise<{ items: Record<string, any>[]; total: number }> {
+  const response = await request('/api/team-checkins')
+  if (!response.ok) throw new Error('班组签到回执读取失败')
   return await response.json()
 }
 
